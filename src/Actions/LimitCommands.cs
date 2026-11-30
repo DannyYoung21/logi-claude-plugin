@@ -7,7 +7,8 @@ namespace Loupedeck.ClaudeControllerPlugin.Actions
 
     // Usage limit keys. Class names are part of saved keypad layouts, so they must not be renamed.
 
-    // Redraws whenever the limits change (and every 30 s for the countdowns); a press refreshes now
+    // Redraws whenever the limits change (and every 30 s for the countdowns); a press refreshes now and repairs a
+    // missing or expired Claude Code login (see UsageLimitService.RefreshNow)
     public abstract class LimitCommand : PluginDynamicCommand
     {
         protected const String LimitsGroup = "LIMITS";
@@ -20,7 +21,7 @@ namespace Loupedeck.ClaudeControllerPlugin.Actions
 
         protected static UsageSummary Usage => UsageLimitService.Instance.Usage;
 
-        protected override void RunCommand(String actionParameter) => UsageLimitService.Instance.RefreshNow();
+        protected override void RunCommand(String actionParameter) => UsageLimitService.Instance.RefreshNow(repairLogin: true);
     }
 
     public abstract class QuotaCommand : LimitCommand

@@ -41,6 +41,16 @@ namespace Loupedeck.ClaudeControllerPlugin.Services
         private TimeSpan _currentInterval = PollInterval;
         private DateTime _lastFetchUtc = DateTime.MinValue;
         private DateTime _lastRenewUtc = DateTime.MinValue;
+        private DateTime _lastSignInUtc = DateTime.MinValue;
+        private DateTime _signInWatchUntilUtc = DateTime.MinValue;
+        private Boolean _tokenExpired;
+        private Boolean _renewOnNextFetch;
+
+        // A limit key opens Claude Code's sign-in at most this often; afterwards the keychain is checked every few
+        // seconds for a while, so the keys light up soon after the sign-in finished
+        private static readonly TimeSpan SignInThrottle = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan SignInWatch = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan SignInPollInterval = TimeSpan.FromSeconds(15);
 
         // Claude Code is started to renew an expired login at most this often, and given this long to finish
         private static readonly TimeSpan RenewThrottle = TimeSpan.FromMinutes(10);
@@ -62,10 +72,23 @@ namespace Loupedeck.ClaudeControllerPlugin.Services
 
         public void Start() => this._pollTimer.Change(TimeSpan.Zero, this._currentInterval);
 
-        // Key press: fetch now unless we just did
-        public void RefreshNow()
+        // Key press: fetch now unless we just did. A limit key also repairs the login (repairLogin): an expired token is
+        // renewed right away, and when the sign-in behind it has run out, Claude Code's own sign-in opens in the terminal.
+        public void RefreshNow(Boolean repairLogin = false)
         {
-            if (DateTime.UtcNow - this._lastFetchUtc >= ManualRefreshThrottle)
+            if (repairLogin && this.Usage.LoginMissing)
+            {
+                this.StartSignIn();
+                return;
+            }
+
+            var due = DateTime.UtcNow - this._lastFetchUtc >= ManualRefreshThrottle;
+            if (repairLogin && this._tokenExpired)
+            {
+                this._renewOnNextFetch = true;
+                due = true;
+            }
+            if (due)
             {
                 _ = this.FetchAsync();
             }
@@ -85,13 +108,21 @@ namespace Loupedeck.ClaudeControllerPlugin.Services
                 this._lastFetchUtc = DateTime.UtcNow;
 
                 var token = ReadAccessToken(out var loginMissing, out var expired);
-                if (token == null && expired && !loginMissing && this.TryRenewLogin())
+                var force = this._renewOnNextFetch;
+                this._renewOnNextFetch = false;
+                if (token == null && expired && !loginMissing && this.TryRenewLogin(force))
                 {
-                    token = ReadAccessToken(out loginMissing, out _);
+                    token = ReadAccessToken(out loginMissing, out expired);
                 }
+                this._tokenExpired = token == null && expired;
                 this.SetLoginMissing(loginMissing);
                 if (token == null)
                 {
+                    // Nobody finished the sign-in a limit key opened: back to the normal pace
+                    if (this._currentInterval == SignInPollInterval && DateTime.UtcNow > this._signInWatchUntilUtc)
+                    {
+                        this.SetInterval(PollInterval);
+                    }
                     return;
                 }
 
@@ -217,10 +248,11 @@ namespace Loupedeck.ClaudeControllerPlugin.Services
         // Claude Code renews an expired login whenever it runs. With only the desktop app in use nothing runs it, so the
         // plugin starts it once for its local /usage command: Claude Code renews the token itself and saves it in the
         // keychain. No prompt goes to a model, no hooks run and no session is saved.
-        private Boolean TryRenewLogin()
+        // force: a limit key was pressed, so the throttle does not apply
+        private Boolean TryRenewLogin(Boolean force)
         {
             var now = DateTime.UtcNow;
-            if (now - this._lastRenewUtc < RenewThrottle)
+            if (!force && now - this._lastRenewUtc < RenewThrottle)
             {
                 return false;
             }
@@ -273,6 +305,56 @@ namespace Loupedeck.ClaudeControllerPlugin.Services
                 return false;
             }
         }
+
+        // The sign-in behind the token has run out (Claude Code's sign-in lasts about a month), so only a new sign-in helps.
+        // A limit key opens Claude Code's own `claude auth login` in the terminal; the user finishes it in the browser and
+        // Claude Code saves the new login in the keychain. The plugin never sees or handles the sign-in itself.
+        private void StartSignIn()
+        {
+            var now = DateTime.UtcNow;
+            if (now - this._lastSignInUtc < SignInThrottle)
+            {
+                return;
+            }
+            this._lastSignInUtc = now;
+
+            var claude = FindClaudeCode();
+            if (claude == null)
+            {
+                PluginLog.Info("No Claude Code login, and Claude Code was not found to sign in");
+                return;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(HookInstaller.DataDir);
+                var script = Path.Combine(HookInstaller.DataDir, "sign-in.command");
+                File.WriteAllText(script,
+                    "#!/bin/zsh\n" +
+                    "clear\n" +
+                    "echo 'Claude Controller: sign in to Claude Code so the keypad can show your usage limits.'\n" +
+                    "echo\n" +
+                    $"{ShellQuote(claude)} auth login\n" +
+                    "echo\n" +
+                    "echo 'You can close this window.'\n");
+                if (OperatingSystem.IsMacOS()) File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+                // .command files open in the user's terminal app
+                var psi = new ProcessStartInfo("/usr/bin/open") { UseShellExecute = false, CreateNoWindow = true };
+                psi.ArgumentList.Add(script);
+                using var _ = Process.Start(psi);
+
+                PluginLog.Info("No Claude Code login: opened Claude Code's sign-in in the terminal");
+                this._signInWatchUntilUtc = now + SignInWatch;
+                this.SetInterval(SignInPollInterval);
+            }
+            catch (Exception ex)
+            {
+                PluginLog.Warning(ex, "Could not open Claude Code's sign-in");
+            }
+        }
+
+        private static String ShellQuote(String value) => "'" + value.Replace("'", "'\\''") + "'";
 
         // Claude Code in the terminal first (it holds the keychain login), else the desktop app's own copy
         // (claude-code/<version>/<build>/claude.app/Contents/MacOS/claude)

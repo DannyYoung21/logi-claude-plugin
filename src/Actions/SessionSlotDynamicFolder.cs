@@ -195,6 +195,7 @@ namespace Loupedeck.ClaudeControllerPlugin.Actions
                 case "WeeklyLimit":
                 case "FiveHourResetTime":
                 case "WeeklyResetTime":
+                    UsageLimitService.Instance.RefreshNow(repairLogin: true);
                     store.TriggerManualSync();
                     break;
             }
